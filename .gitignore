@@ -44,7 +44,7 @@ terraform/terraform.tfstate
 terraform/terraform.tfstate.backup
 terraform/*.tfvars
 
-server
+/server
 
 node_modules/
 .next/
