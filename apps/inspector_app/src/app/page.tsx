@@ -1,9 +1,10 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState } from 'react'
 import ImageDropzone from '@/components/ImageDropzone'
 import ConditionBadge from '@/components/ConditionBadge'
 import IssueList from '@/components/IssueList'
+import { compressImage } from '@/lib/image'
 
 type Mode = 'analyze' | 'compare'
 
@@ -42,34 +43,37 @@ export default function Page() {
   const [after, setAfter] = useState<File | null>(null)
   const [compareResult, setCompareResult] = useState<ComparisonReport | null>(null)
   const [loading, setLoading] = useState(false)
+  const [loadingSample, setLoadingSample] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  useEffect(() => {
-    async function loadTestImages() {
-      async function toFile(path: string, name: string) {
-        try {
-          const res = await fetch(path)
-          if (!res.ok) return null
-          const blob = await res.blob()
-          return new File([blob], name, { type: blob.type || 'image/jpeg' })
-        } catch {
-          return null
-        }
+  async function toFile(path: string, name: string) {
+    const res = await fetch(path)
+    if (!res.ok) return null
+    const blob = await res.blob()
+    return new File([blob], name, { type: blob.type || 'image/jpeg' })
+  }
+
+  async function loadSamplesForMode() {
+    setLoadingSample(true)
+    setError(null)
+    try {
+      if (mode === 'analyze') {
+        const room = await toFile('/room.jpg', 'room.jpg')
+        if (room) setImage(room)
+      } else {
+        const [beforeImg, afterImg] = await Promise.all([
+          toFile('/before.jpg', 'before.jpg'),
+          toFile('/after.jpg', 'after.jpg'),
+        ])
+        if (beforeImg) setBefore(beforeImg)
+        if (afterImg) setAfter(afterImg)
       }
-
-      const [room, beforeImg, afterImg] = await Promise.all([
-        toFile('/room.jpg', 'room.jpg'),
-        toFile('/before.jpg', 'before.jpg'),
-        toFile('/after.jpg', 'after.jpg'),
-      ])
-
-      if (room) setImage(room)
-      if (beforeImg) setBefore(beforeImg)
-      if (afterImg) setAfter(afterImg)
+    } catch {
+      setError('Failed to load sample image.')
+    } finally {
+      setLoadingSample(false)
     }
-
-    loadTestImages()
-  }, [])
+  }
 
   function switchMode(next: Mode) {
     setMode(next)
@@ -85,6 +89,9 @@ export default function Page() {
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
+    if (mode === 'analyze' && !image) return
+    if (mode === 'compare' && (!before || !after)) return
+
     setLoading(true)
     setError(null)
     if (mode === 'analyze') {
@@ -93,20 +100,23 @@ export default function Page() {
       setCompareResult(null)
     }
 
-    const fd = new FormData()
-    fd.append('room_name', roomName || 'Unknown Room')
-    if (floorUnit) fd.append('floor_unit', floorUnit)
-
-    if (mode === 'analyze') {
-      if (!image) return
-      fd.append('image', image)
-    } else {
-      if (!before || !after) return
-      fd.append('before', before)
-      fd.append('after', after)
-    }
-
     try {
+      const fd = new FormData()
+      fd.append('room_name', roomName || 'Unknown Room')
+      if (floorUnit) fd.append('floor_unit', floorUnit)
+
+      if (mode === 'analyze') {
+        const compressed = await compressImage(image!)
+        fd.append('image', compressed)
+      } else {
+        const [compressedBefore, compressedAfter] = await Promise.all([
+          compressImage(before!),
+          compressImage(after!),
+        ])
+        fd.append('before', compressedBefore)
+        fd.append('after', compressedAfter)
+      }
+
       const endpoint = mode === 'analyze' ? '/api/analyze' : '/api/compare'
       const res = await fetch(endpoint, { method: 'POST', body: fd })
       const data = await res.json()
@@ -162,6 +172,19 @@ export default function Page() {
           </div>
 
           <form onSubmit={handleSubmit} className="p-5 flex flex-col gap-4">
+            <div className="flex items-center justify-between">
+              <span className="text-xs text-neutral-400">
+                {mode === 'analyze' ? 'Upload a room photo' : 'Upload before & after photos'}
+              </span>
+              <button
+                type="button"
+                onClick={loadSamplesForMode}
+                disabled={loading || loadingSample}
+                className="text-xs text-neutral-500 hover:text-neutral-900 underline underline-offset-2 disabled:opacity-40"
+              >
+                {loadingSample ? 'Loading sample...' : mode === 'analyze' ? 'Load sample photo' : 'Load sample photos'}
+              </button>
+            </div>
             {mode === 'analyze' ? (
               <ImageDropzone label="Photo" file={image} onChange={setImage} disabled={loading} />
             ) : (

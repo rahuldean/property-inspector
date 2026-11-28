@@ -1,6 +1,6 @@
 'use client'
 
-import { useRef, useState, useCallback } from 'react'
+import { useRef, useState, useCallback, useEffect } from 'react'
 
 interface Props {
   label: string
@@ -12,6 +12,19 @@ interface Props {
 export default function ImageDropzone({ label, file, onChange, disabled }: Props) {
   const inputRef = useRef<HTMLInputElement>(null)
   const [dragging, setDragging] = useState(false)
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!file) {
+      setPreviewUrl(null)
+      return
+    }
+    const url = URL.createObjectURL(file)
+    setPreviewUrl(url)
+    return () => {
+      URL.revokeObjectURL(url)
+    }
+  }, [file])
 
   const handleDrop = useCallback(
     (e: React.DragEvent) => {
@@ -23,8 +36,6 @@ export default function ImageDropzone({ label, file, onChange, disabled }: Props
     },
     [disabled, onChange]
   )
-
-  const previewUrl = file ? URL.createObjectURL(file) : null
 
   return (
     <div className="flex flex-col gap-1.5">
@@ -47,7 +58,6 @@ export default function ImageDropzone({ label, file, onChange, disabled }: Props
               src={previewUrl}
               alt="preview"
               className="w-full object-cover max-h-64"
-              onLoad={() => URL.revokeObjectURL(previewUrl)}
             />
             {!disabled && (
               <div className="absolute inset-0 bg-white/80 opacity-0 hover:opacity-100 transition-opacity flex items-center justify-center">

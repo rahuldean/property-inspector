@@ -15,11 +15,11 @@ func TestNewClientDefaults(t *testing.T) {
 	if c.model != "inspector" {
 		t.Errorf("expected default model inspector, got %s", c.model)
 	}
-	if c.maxRetries != 3 {
-		t.Errorf("expected default maxRetries 3, got %d", c.maxRetries)
+	if c.maxRetries != 2 {
+		t.Errorf("expected default maxRetries 2, got %d", c.maxRetries)
 	}
-	if c.timeout != 30*time.Second {
-		t.Errorf("expected default timeout 30s, got %s", c.timeout)
+	if c.timeout != 60*time.Second {
+		t.Errorf("expected default timeout 60s, got %s", c.timeout)
 	}
 	if c.httpClient == nil {
 		t.Error("expected httpClient to be initialized")

@@ -14,16 +14,10 @@ import (
 func TestCompareInspectionsSuccess(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		modelResp := `{
-			"before_analysis": {
-				"issues": [{"category": "Flooring", "severity": "moderate", "description": "Scratched hardwood", "location": "center", "confidence": 0.9}],
-				"summary": "Floor damage noted.",
-				"overall_condition": "fair"
-			},
-			"after_analysis": {
-				"issues": [],
-				"summary": "Floor has been refinished.",
-				"overall_condition": "good"
-			},
+			"before_condition": "fair",
+			"before_summary": "Floor damage noted.",
+			"after_condition": "good",
+			"after_summary": "Floor has been refinished.",
 			"resolved_issues": [{"category": "Flooring", "severity": "moderate", "description": "Scratched hardwood", "location": "center", "confidence": 0.9}],
 			"new_issues": [],
 			"unchanged_issues": [],

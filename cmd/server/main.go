@@ -2,23 +2,42 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
+	"sync"
+	"syscall"
 	"time"
 
-	"cloud.google.com/go/bigquery"
 	"github.com/rahuldean/property-inspector/inspector"
 )
 
+const (
+	multipartOverheadBytes = 1 << 20 // 1 MiB for form metadata/boundaries
+	responseCacheMaxItems  = 128
+	responseCacheTTL       = 24 * time.Hour
+)
+
 func main() {
+	healthCheck := flag.Bool("health-check", false, "run HTTP health check and exit")
+	flag.Parse()
+
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8080"
+	}
+
+	if *healthCheck {
+		os.Exit(runHealthCheck(port))
 	}
 
 	litellmURL := os.Getenv("LITELLM_URL")
@@ -31,9 +50,9 @@ func main() {
 		model = "inspector"
 	}
 
-	maxUploadMB := 32
+	maxUploadMB := 16
 	if v := os.Getenv("MAX_UPLOAD_MB"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			maxUploadMB = n
 		}
 	}
@@ -46,38 +65,87 @@ func main() {
 		inspector.WithCFAccessClientSecret(os.Getenv("CF_ACCESS_CLIENT_SECRET")),
 	)
 
-	var bqLogger *BQLogger
-	if projectID := os.Getenv("GOOGLE_CLOUD_PROJECT"); projectID != "" {
+	var dbLogger *DBLogger
+	if dbURL := os.Getenv("DATABASE_URL"); dbURL != "" {
 		var err error
-		bqLogger, err = newBQLogger(context.Background(), projectID)
+		dbLogger, err = newDBLogger(context.Background(), dbURL)
 		if err != nil {
-			log.Printf("bigquery logger init failed (logging disabled): %v", err)
+			log.Printf("db logger init failed (logging disabled): %v", err)
+		} else {
+			log.Println("inspection logging enabled (PostgreSQL)")
 		}
 	}
 
+	cache := newResponseCache(responseCacheMaxItems, responseCacheTTL)
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", handleHealth)
-	mux.HandleFunc("POST /analyze", handleAnalyze(client, model, int64(maxUploadMB), bqLogger))
-	mux.HandleFunc("POST /compare", handleCompare(client, model, int64(maxUploadMB), bqLogger))
+	mux.HandleFunc("POST /analyze", handleAnalyze(client, model, int64(maxUploadMB), dbLogger, cache))
+	mux.HandleFunc("POST /compare", handleCompare(client, model, int64(maxUploadMB), dbLogger, cache))
 
-	log.Printf("starting server on :%s (litellm: %s, model: %s)", port, litellmURL, model)
-	if err := http.ListenAndServe(":"+port, mux); err != nil {
-		log.Fatal(err)
+	srv := &http.Server{
+		Addr:              ":" + port,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		WriteTimeout:      180 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	go func() {
+		log.Printf("starting server on :%s (litellm: %s, model: %s, max_upload_mb: %d)", port, litellmURL, model, maxUploadMB)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatal(err)
+		}
+	}()
+
+	<-ctx.Done()
+	log.Println("shutting down server...")
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("http server shutdown error: %v", err)
+	}
+	if dbLogger != nil {
+		if err := dbLogger.Close(shutdownCtx); err != nil {
+			log.Printf("db logger close error: %v", err)
+		}
 	}
 }
 
 func handleHealth(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
-func handleAnalyze(client *inspector.Client, model string, maxUploadMB int64, bqLogger *BQLogger) http.HandlerFunc {
+func runHealthCheck(port string) int {
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get("http://127.0.0.1:" + port + "/health")
+	if err != nil {
+		return 1
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 1
+	}
+	return 0
+}
+
+func handleAnalyze(client *inspector.Client, model string, maxUploadMB int64, dbLogger *DBLogger, cache *responseCache) http.HandlerFunc {
+	maxBytes := maxUploadMB << 20
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
+		r.Body = http.MaxBytesReader(w, r.Body, maxBytes+multipartOverheadBytes)
 
-		if err := r.ParseMultipartForm(maxUploadMB << 20); err != nil {
-			httpError(w, "failed to parse form", http.StatusBadRequest)
+		if err := r.ParseMultipartForm(maxBytes); err != nil {
+			httpError(w, "request too large or invalid form", http.StatusBadRequest)
 			return
+		}
+		if r.MultipartForm != nil {
+			defer r.MultipartForm.RemoveAll()
 		}
 
 		file, header, err := r.FormFile("image")
@@ -87,20 +155,11 @@ func handleAnalyze(client *inspector.Client, model string, maxUploadMB int64, bq
 		}
 		defer file.Close()
 
-		// Write to a temp file so the inspector library can read it.
-		tmpFile, err := os.CreateTemp("", "inspect-*-"+header.Filename)
+		imgBytes, err := readLimitedBytes(file, maxBytes)
 		if err != nil {
-			httpError(w, "failed to create temp file", http.StatusInternalServerError)
+			httpError(w, "failed to read image", http.StatusBadRequest)
 			return
 		}
-		defer os.Remove(tmpFile.Name())
-		defer tmpFile.Close()
-
-		if _, err := tmpFile.ReadFrom(file); err != nil {
-			httpError(w, "failed to save upload", http.StatusInternalServerError)
-			return
-		}
-		tmpFile.Close()
 
 		meta := inspector.RoomMeta{
 			RoomName:    r.FormValue("room_name"),
@@ -111,13 +170,21 @@ func handleAnalyze(client *inspector.Client, model string, maxUploadMB int64, bq
 			meta.RoomName = "Unknown Room"
 		}
 
-		result, err := client.AnalyzeRoom(r.Context(), tmpFile.Name(), meta)
+		cacheKey := buildCacheKey("analyze", model, meta.RoomName, meta.FloorUnit, imgBytes)
+		if cached, ok := cache.Get(cacheKey); ok {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Cache", "HIT")
+			_, _ = w.Write(cached)
+			return
+		}
+
+		result, err := client.AnalyzeRoomBytes(r.Context(), imgBytes, header.Filename, meta)
 		elapsed := time.Since(start).Milliseconds()
 		if err != nil {
 			log.Printf("analyze error: %v", err)
-			httpError(w, fmt.Sprintf("analysis failed: %v", err), http.StatusInternalServerError)
-			if bqLogger != nil {
-				bqLogger.LogAsync(inspectionRow{
+			httpError(w, fmt.Sprintf("analysis failed: %v", err), http.StatusBadGateway)
+			if dbLogger != nil {
+				dbLogger.LogAsync(inspectionRow{
 					ID:             newUUID(),
 					RoomName:       meta.RoomName,
 					FloorUnit:      meta.FloorUnit,
@@ -131,18 +198,26 @@ func handleAnalyze(client *inspector.Client, model string, maxUploadMB int64, bq
 			return
 		}
 
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(result)
+		payload, err := json.Marshal(result)
+		if err != nil {
+			httpError(w, "failed to encode response", http.StatusInternalServerError)
+			return
+		}
+		cache.Set(cacheKey, payload)
 
-		if bqLogger != nil {
-			bqLogger.LogAsync(inspectionRow{
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Cache", "MISS")
+		_, _ = w.Write(payload)
+
+		if dbLogger != nil {
+			dbLogger.LogAsync(inspectionRow{
 				ID:               newUUID(),
 				RoomName:         meta.RoomName,
 				FloorUnit:        meta.FloorUnit,
 				Endpoint:         "/analyze",
 				ModelUsed:        model,
 				OverallCondition: result.OverallCondition,
-				AfterIssueCount:  bigquery.NullInt64{Int64: int64(len(result.Issues)), Valid: true},
+				AfterIssueCount:  int64Ptr(int64(len(result.Issues))),
 				ResponseTimeMs:   elapsed,
 				Error:            false,
 				InspectedAt:      meta.InspectedAt,
@@ -151,13 +226,19 @@ func handleAnalyze(client *inspector.Client, model string, maxUploadMB int64, bq
 	}
 }
 
-func handleCompare(client *inspector.Client, model string, maxUploadMB int64, bqLogger *BQLogger) http.HandlerFunc {
+func handleCompare(client *inspector.Client, model string, maxUploadMB int64, dbLogger *DBLogger, cache *responseCache) http.HandlerFunc {
+	maxFileBytes := maxUploadMB << 20
+	maxTotalBytes := maxFileBytes*2 + multipartOverheadBytes
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
+		r.Body = http.MaxBytesReader(w, r.Body, maxTotalBytes)
 
-		if err := r.ParseMultipartForm(maxUploadMB * 2 << 20); err != nil {
-			httpError(w, "failed to parse form", http.StatusBadRequest)
+		if err := r.ParseMultipartForm(maxFileBytes * 2); err != nil {
+			httpError(w, "request too large or invalid form", http.StatusBadRequest)
 			return
+		}
+		if r.MultipartForm != nil {
+			defer r.MultipartForm.RemoveAll()
 		}
 
 		beforeFile, beforeHeader, err := r.FormFile("before")
@@ -174,20 +255,17 @@ func handleCompare(client *inspector.Client, model string, maxUploadMB int64, bq
 		}
 		defer afterFile.Close()
 
-		// Save both to temp files
-		beforeTmp, err := saveTempFile(beforeFile, beforeHeader.Filename)
+		beforeBytes, err := readLimitedBytes(beforeFile, maxFileBytes)
 		if err != nil {
-			httpError(w, "failed to save before image", http.StatusInternalServerError)
+			httpError(w, "failed to read before image", http.StatusBadRequest)
 			return
 		}
-		defer os.Remove(beforeTmp)
 
-		afterTmp, err := saveTempFile(afterFile, afterHeader.Filename)
+		afterBytes, err := readLimitedBytes(afterFile, maxFileBytes)
 		if err != nil {
-			httpError(w, "failed to save after image", http.StatusInternalServerError)
+			httpError(w, "failed to read after image", http.StatusBadRequest)
 			return
 		}
-		defer os.Remove(afterTmp)
 
 		meta := inspector.RoomMeta{
 			RoomName:    r.FormValue("room_name"),
@@ -198,13 +276,21 @@ func handleCompare(client *inspector.Client, model string, maxUploadMB int64, bq
 			meta.RoomName = "Unknown Room"
 		}
 
-		result, err := client.CompareInspections(r.Context(), beforeTmp, afterTmp, meta)
+		cacheKey := buildCacheKey("compare", model, meta.RoomName, meta.FloorUnit, beforeBytes, afterBytes)
+		if cached, ok := cache.Get(cacheKey); ok {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Cache", "HIT")
+			_, _ = w.Write(cached)
+			return
+		}
+
+		result, err := client.CompareInspectionsBytes(r.Context(), beforeBytes, beforeHeader.Filename, afterBytes, afterHeader.Filename, meta)
 		elapsed := time.Since(start).Milliseconds()
 		if err != nil {
 			log.Printf("compare error: %v", err)
-			httpError(w, fmt.Sprintf("comparison failed: %v", err), http.StatusInternalServerError)
-			if bqLogger != nil {
-				bqLogger.LogAsync(inspectionRow{
+			httpError(w, fmt.Sprintf("comparison failed: %v", err), http.StatusBadGateway)
+			if dbLogger != nil {
+				dbLogger.LogAsync(inspectionRow{
 					ID:             newUUID(),
 					RoomName:       meta.RoomName,
 					FloorUnit:      meta.FloorUnit,
@@ -218,19 +304,27 @@ func handleCompare(client *inspector.Client, model string, maxUploadMB int64, bq
 			return
 		}
 
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(result)
+		payload, err := json.Marshal(result)
+		if err != nil {
+			httpError(w, "failed to encode response", http.StatusInternalServerError)
+			return
+		}
+		cache.Set(cacheKey, payload)
 
-		if bqLogger != nil {
-			bqLogger.LogAsync(inspectionRow{
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Cache", "MISS")
+		_, _ = w.Write(payload)
+
+		if dbLogger != nil {
+			dbLogger.LogAsync(inspectionRow{
 				ID:               newUUID(),
 				RoomName:         meta.RoomName,
 				FloorUnit:        meta.FloorUnit,
 				Endpoint:         "/compare",
 				ModelUsed:        model,
 				OverallCondition: result.AfterAnalysis.OverallCondition,
-				BeforeIssueCount: bigquery.NullInt64{Int64: int64(len(result.BeforeAnalysis.Issues)), Valid: true},
-				AfterIssueCount:  bigquery.NullInt64{Int64: int64(len(result.AfterAnalysis.Issues)), Valid: true},
+				BeforeIssueCount: int64Ptr(int64(len(result.BeforeAnalysis.Issues))),
+				AfterIssueCount:  int64Ptr(int64(len(result.AfterAnalysis.Issues))),
 				ResponseTimeMs:   elapsed,
 				Error:            false,
 				InspectedAt:      meta.InspectedAt,
@@ -239,22 +333,85 @@ func handleCompare(client *inspector.Client, model string, maxUploadMB int64, bq
 	}
 }
 
-func saveTempFile(src io.Reader, name string) (string, error) {
-	tmp, err := os.CreateTemp("", "inspect-*-"+name)
+func readLimitedBytes(src io.Reader, maxBytes int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(src, maxBytes+1))
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	if _, err := io.Copy(tmp, src); err != nil {
-		tmp.Close()
-		os.Remove(tmp.Name())
-		return "", err
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file exceeds %d bytes", maxBytes)
 	}
-	tmp.Close()
-	return tmp.Name(), nil
+	return data, nil
 }
 
 func httpError(w http.ResponseWriter, msg string, code int) {
+	writeJSON(w, code, map[string]string{"error": msg})
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	json.NewEncoder(w).Encode(map[string]string{"error": msg})
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		log.Printf("failed to write JSON response: %v", err)
+	}
+}
+
+func buildCacheKey(endpoint, model, roomName, floorUnit string, blobs ...[]byte) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte(endpoint + "|" + model + "|" + roomName + "|" + floorUnit))
+	for _, b := range blobs {
+		sum := sha256.Sum256(b)
+		_, _ = h.Write(sum[:])
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+type cacheEntry struct {
+	payload   []byte
+	expiresAt time.Time
+}
+
+// responseCache is a bounded, TTL-based in-memory cache for serialized JSON responses.
+type responseCache struct {
+	mu       sync.RWMutex
+	maxItems int
+	ttl      time.Duration
+	entries  map[string]cacheEntry
+	order    []string
+}
+
+func newResponseCache(maxItems int, ttl time.Duration) *responseCache {
+	return &responseCache{
+		maxItems: maxItems,
+		ttl:      ttl,
+		entries:  make(map[string]cacheEntry, maxItems),
+		order:    make([]string, 0, maxItems),
+	}
+}
+
+func (c *responseCache) Get(key string) ([]byte, bool) {
+	c.mu.RLock()
+	entry, ok := c.entries[key]
+	c.mu.RUnlock()
+	if !ok || time.Now().After(entry.expiresAt) {
+		return nil, false
+	}
+	return entry.payload, true
+}
+
+func (c *responseCache) Set(key string, payload []byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, exists := c.entries[key]; !exists {
+		if len(c.order) >= c.maxItems {
+			evict := c.order[0]
+			c.order = c.order[1:]
+			delete(c.entries, evict)
+		}
+		c.order = append(c.order, key)
+	}
+	c.entries[key] = cacheEntry{
+		payload:   payload,
+		expiresAt: time.Now().Add(c.ttl),
+	}
 }

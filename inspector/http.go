@@ -7,9 +7,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math"
+	"math/rand/v2"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -52,22 +53,47 @@ type chatResponse struct {
 	} `json:"error,omitempty"`
 }
 
+const maxResponseBytes = 4 << 20 // 4 MiB cap on upstream JSON response
+
 // encodeImageToDataURI reads an image file and returns a base64 data URI.
 func encodeImageToDataURI(path string) (string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return "", fmt.Errorf("reading image %s: %w", path, err)
 	}
+	return encodeBytesToDataURI(data, path), nil
+}
 
-	mime := "image/jpeg"
-	if strings.HasSuffix(strings.ToLower(path), ".png") {
-		mime = "image/png"
-	} else if strings.HasSuffix(strings.ToLower(path), ".webp") {
-		mime = "image/webp"
+// encodeBytesToDataURI encodes raw image bytes into a base64 data URI,
+// detecting the MIME type from magic bytes with filename extension fallback.
+func encodeBytesToDataURI(data []byte, filename string) string {
+	mime := detectImageMIME(data, filename)
+	prefix := "data:" + mime + ";base64,"
+	encLen := base64.StdEncoding.EncodedLen(len(data))
+	buf := make([]byte, len(prefix)+encLen)
+	copy(buf, prefix)
+	base64.StdEncoding.Encode(buf[len(prefix):], data)
+	return string(buf)
+}
+
+func detectImageMIME(data []byte, filename string) string {
+	if len(data) > 0 {
+		detected := http.DetectContentType(data)
+		if strings.HasPrefix(detected, "image/") {
+			return detected
+		}
 	}
-
-	encoded := base64.StdEncoding.EncodeToString(data)
-	return fmt.Sprintf("data:%s;base64,%s", mime, encoded), nil
+	lower := strings.ToLower(filename)
+	switch {
+	case strings.HasSuffix(lower, ".png"):
+		return "image/png"
+	case strings.HasSuffix(lower, ".webp"):
+		return "image/webp"
+	case strings.HasSuffix(lower, ".gif"):
+		return "image/gif"
+	default:
+		return "image/jpeg"
+	}
 }
 
 // sendChat sends a request to the LiteLLM proxy and returns the raw
@@ -92,13 +118,13 @@ func (c *Client) sendChat(ctx context.Context, systemPrompt string, parts []cont
 	}
 
 	var lastErr error
+	var nextDelay time.Duration
 	for attempt := 0; attempt <= c.maxRetries; attempt++ {
 		if attempt > 0 {
-			backoff := time.Duration(math.Pow(2, float64(attempt-1))) * 500 * time.Millisecond
 			select {
 			case <-ctx.Done():
 				return "", ctx.Err()
-			case <-time.After(backoff):
+			case <-time.After(nextDelay):
 			}
 		}
 
@@ -120,13 +146,15 @@ func (c *Client) sendChat(ctx context.Context, systemPrompt string, parts []cont
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
 			lastErr = fmt.Errorf("request failed: %w", err)
+			nextDelay = retryDelay(attempt+1, "")
 			continue
 		}
 
-		respBody, err := io.ReadAll(resp.Body)
+		respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 		resp.Body.Close()
 		if err != nil {
 			lastErr = fmt.Errorf("reading response: %w", err)
+			nextDelay = retryDelay(attempt+1, "")
 			continue
 		}
 
@@ -137,6 +165,7 @@ func (c *Client) sendChat(ctx context.Context, systemPrompt string, parts []cont
 				Model:      c.model,
 				Message:    string(respBody),
 			}
+			nextDelay = retryDelay(attempt+1, resp.Header.Get("Retry-After"))
 			continue
 		}
 
@@ -169,6 +198,24 @@ func (c *Client) sendChat(ctx context.Context, systemPrompt string, parts []cont
 	}
 
 	return "", fmt.Errorf("all %d retries exhausted: %w", c.maxRetries, lastErr)
+}
+
+// retryDelay computes a jittered exponential backoff, honoring Retry-After (seconds) when present.
+func retryDelay(attempt int, retryAfter string) time.Duration {
+	if secs, err := strconv.Atoi(strings.TrimSpace(retryAfter)); err == nil && secs > 0 {
+		d := time.Duration(secs) * time.Second
+		if d > 30*time.Second {
+			d = 30 * time.Second
+		}
+		return d
+	}
+	base := 500 * time.Millisecond
+	capDelay := 10 * time.Second
+	maxDelay := base << min(attempt-1, 5)
+	if maxDelay > capDelay {
+		maxDelay = capDelay
+	}
+	return time.Duration(rand.Int64N(int64(maxDelay) + 1))
 }
 
 // stripCodeFences removes markdown code fences that models sometimes

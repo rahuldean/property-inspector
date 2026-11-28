@@ -14,7 +14,16 @@ func (c *Client) AnalyzeRoom(ctx context.Context, imagePath string, meta RoomMet
 	if err != nil {
 		return nil, err
 	}
+	return c.analyzeRoomDataURI(ctx, dataURI, meta)
+}
 
+// AnalyzeRoomBytes analyzes an in-memory image without requiring a temp file on disk.
+func (c *Client) AnalyzeRoomBytes(ctx context.Context, image []byte, filename string, meta RoomMeta) (*RoomAnalysis, error) {
+	dataURI := encodeBytesToDataURI(image, filename)
+	return c.analyzeRoomDataURI(ctx, dataURI, meta)
+}
+
+func (c *Client) analyzeRoomDataURI(ctx context.Context, dataURI string, meta RoomMeta) (*RoomAnalysis, error) {
 	parts := []contentPart{
 		{Type: "image_url", ImageURL: &imageURL{URL: dataURI}},
 		{Type: "text", Text: fmt.Sprintf("Analyze this image of %s in %s.", meta.RoomName, meta.FloorUnit)},

@@ -22,14 +22,25 @@ func NewClient(opts ...Option) *Client {
 	c := &Client{
 		baseURL:    "http://localhost:4000",
 		model:      "inspector",
-		timeout:    30 * time.Second,
-		maxRetries: 3,
+		timeout:    60 * time.Second,
+		maxRetries: 2,
 	}
 	for _, opt := range opts {
 		opt(c)
 	}
 	if c.httpClient == nil {
-		c.httpClient = &http.Client{Timeout: c.timeout}
+		transport := &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			MaxIdleConns:          100,
+			MaxIdleConnsPerHost:   64,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+		c.httpClient = &http.Client{
+			Timeout:   c.timeout,
+			Transport: transport,
+		}
 	}
 	return c
 }

@@ -30,16 +30,10 @@ Compare the two images and determine what issues were resolved, what new issues 
 Respond with ONLY valid JSON matching this schema - no markdown, no backticks, no explanation:
 
 {
-  "before_analysis": {
-    "issues": [{"category": "string", "severity": "string", "description": "string", "location": "string", "confidence": number}],
-    "summary": "string",
-    "overall_condition": "string (excellent | good | fair | poor)"
-  },
-  "after_analysis": {
-    "issues": [{"category": "string", "severity": "string", "description": "string", "location": "string", "confidence": number}],
-    "summary": "string",
-    "overall_condition": "string (excellent | good | fair | poor)"
-  },
+  "before_condition": "string (excellent | good | fair | poor)",
+  "before_summary": "string (1-2 sentence overview of before state)",
+  "after_condition": "string (excellent | good | fair | poor)",
+  "after_summary": "string (1-2 sentence overview of after state)",
   "resolved_issues": [{"category": "string", "severity": "string", "description": "string", "location": "string", "confidence": number}],
   "new_issues": [{"category": "string", "severity": "string", "description": "string", "location": "string", "confidence": number}],
   "unchanged_issues": [{"category": "string", "severity": "string", "description": "string", "location": "string", "confidence": number}],
